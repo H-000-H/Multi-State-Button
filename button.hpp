@@ -1,28 +1,39 @@
-/**
+﻿/**
  * SPDX-License-Identifier: Apache-2.0
  * cpp通用按键库函数
- * 消抖默认开启;用了 RC 硬件消抖的话,把消抖时长设为 0 即可关闭
+ * 消抖我默认是设置的如果你用了RC硬件消抖可以把消抖直接设为0直接就关闭消抖了
  *
- * 特性:
- *   非模板设计:所有按键挂在同一张链表,Button::scan() 一次驱动全部
- *   回调模式:普通 void* 函数指针,类型由调用方自定
- *   仅需 C++11:位图与链表头用 extern 声明,定义在使用方任一 .cpp 各一行
- *   get_tick():static inline 占位返回 -ENOSYS,接入真实毫秒 tick 时
- *     直接改本文件该函数体即可(命名空间内 static inline,无 ODR 问题)
+ * 回调模式(编译期自动切换,两套 API 互斥):
+ *   接入 mini_tree: 板级 DTS 声明 compatible="mini,button" → dtc-lite 生成
+ *     DTC_GEN_COUNT_MINI_BUTTON → 自动启用 ETL 版回调(etl::delegate,类型安全)
+ *   未接入 mini_tree: 手动定义 CONFIG_BUTTON_USE_ETL 也可启用 ETL 版回调
+ *   以上都没有:        退回普通 void* 回调,不依赖任何第三方库,通用性优先
  */
 #pragma once
 #include <cstdint>
 #include <errno.h>
+#include "osal.h"
+
+#if defined(__has_include)
+#if __has_include(<etl/delegate.h>)
+#    define BUTTON_HAVE_ETL_DELEGATE 1
+#  endif
+#endif
+
+/* DTC 宏兜底:未接入 mini_tree 时 DTC_GEN_COUNT_MINI_BUTTON 不会由 dtc-lite 生成,这里给 0 */
+#ifndef DTC_GEN_COUNT_MINI_BUTTON
+#  define DTC_GEN_COUNT_MINI_BUTTON 0
+#endif
+
+/* ETL 可用 && (接入 mini_tree || 手动开启),才启用 ETL 版回调 */
+#if defined(BUTTON_HAVE_ETL_DELEGATE) && ((DTC_GEN_COUNT_MINI_BUTTON > 0) || defined(CONFIG_BUTTON_USE_ETL))
+#  define BUTTON_FEATURE_ETL 1
+#  include <etl/delegate.h>
+#endif
 
 namespace button
 {
-/**
- * @brief 按键 id 分配位图(1<<(id-1) 对应一个按键)
- *
- * extern 声明:定义在使用方任意一个 .cpp 中提供一行即可(遗漏会链接报错):
- *   namespace button { uint32_t bit = 0; }
- */
-extern uint32_t bit;
+inline uint32_t bit = 0;                                                       /*<按键 id 分配位图(1<<(id-1) 对应一个按键)*/
 
 /**
  * @brief 计算最低位 1 的位置
@@ -61,7 +72,7 @@ enum class Button_Event
     kSignal_Pressed_Click      ,                                               /*<单击完成*/
     kDouble_Pressed_Click      ,                                               /*<双击完成*/
     kPressed_Repeat_Click      ,                                               /*<连击*/
-    kPressed_Short_Start       ,                                               /*<短按开始(触发一次)*/
+    kPressed_Short_Start       ,                                               /*<短按开始(触发1次)*/
     kPressed_Short_Over        ,                                               /*<短按结束*/
     kPressed_Long_Start        ,                                               /*<长按开始*/
     kPressed_Long_Over         ,                                               /*<长按结束(触发一次)*/
@@ -162,7 +173,7 @@ static inline int get_tick();
  * @brief 按键类:管理单个按键的状态机与事件回调
  *
  * 非模板设计:所有按键挂在同一张链表,Button::scan() 一次驱动全部;
- * 回调为普通 void* 函数指针,类型由调用方自定。
+ * 回调类型由编译期特性开关决定(ETL delegate 或 void* 函数指针)。
  */
 class Button
 {
@@ -173,6 +184,7 @@ public:
         id = bit_alloc();                    /* 满员时返回 0,不挂链表 */
         if(id != 0U)
             list_append(this);
+        
     }
 
     /**@brief 析构:释放 id 并从链表移除*/
@@ -183,8 +195,20 @@ public:
         list_remove(this);
     }
 
+#ifdef BUTTON_FEATURE_ETL
+    /**@brief 回调类型:ETL delegate,注册方式与普通 C 函数指针一致
+     * @code
+     * // 方式一:普通函数(无需额外状态时最省事)
+     * btn.callback_register(Button_Callback::create<my_on_event>());
+     * // 方式二:左值 lambda 捕获用户数据(带状态时)
+     * auto on_evt = [&data](button::Button& self) -> bool { ... };
+     * btn.callback_register(on_evt);
+     * @endcode*/
+    using Button_Callback = etl::delegate<bool(Button& self)>;
+#else
     /**@brief 回调类型:函数指针 + 用户数据指针(可为空),回调内自行 cast 还原*/
     using Button_Callback = bool (*)(void* user, Button& self);
+#endif
 
     uint16_t max_multiple_clicks_interval_ms = kMultiple_Click_Interval_Ms;          /*<多次点击判定间隔(毫秒)*/
 
@@ -200,8 +224,20 @@ public:
 
     uint16_t long_hold_trigger_ms            = kLong_Hold_Trigger_Ms;                /*<长按保持触发时间(毫秒)*/
 
+#ifdef BUTTON_FEATURE_ETL
     /**
-     * @brief 外侧回调注册入口
+     * @brief 外侧回调注册入口(ETL 版)
+     * @param Callback delegate 回调(函数指针或左值 lambda,用法见 Button_Callback 注释)
+     * @return 是否注册成功
+     */
+    bool callback_register(Button_Callback Callback)
+    {
+        event_cb = Callback;
+        return true;
+    }
+#else
+    /**
+     * @brief 外侧回调注册入口(void* 版)
      * @param Callback 回调函数
      * @param user 用户数据指针(类型由调用方自定,可为空)
      * @return 是否注册成功
@@ -212,6 +248,7 @@ public:
         user_data = user;
         return true;
     }
+#endif
 
     /**
      * @brief 读取当前事件
@@ -401,9 +438,13 @@ public:
     }
 
 private:
+#ifdef BUTTON_FEATURE_ETL
+    Button_Callback event_cb;                                                       /*<回调对象(delegate)*/
+#else
     Button_Callback event_cb                  = nullptr;                            /*<回调函数指针*/
 
     void*           user_data                 = nullptr;                            /*<用户数据指针*/
+#endif
 
     static Button*  s_head;                                                         /*<单链表头*/
 
@@ -428,8 +469,13 @@ private:
     void trigger(Button_Event evt)
     {
         event = evt;
+#ifdef BUTTON_FEATURE_ETL
+        if(event_cb)                                  
+            event_cb(*this);
+#else
         if(event_cb)
             event_cb(user_data, *this);
+#endif
     }
 
     /**
@@ -490,9 +536,8 @@ private:
     }
 }__attribute__((aligned(4)));
 
-/**@brief 按键单链表头 extern:定义在使用方任意一个 .cpp 中提供一行即可(遗漏会链接报错):
- *   namespace button { Button* Button::s_head = nullptr; }
- * (所有按键共用,跨编译单元共享同一链表头)*/
+/**@brief 按键单链表头(类外定义,所有按键共用;)*/
+inline Button* Button::s_head = nullptr;
 
 /**
  * @brief 读取已分配按钮数量
@@ -504,16 +549,11 @@ inline uint8_t read_num()
 }
 
 /**
- * @brief 返回系统毫秒 tick(可移植默认实现)
- *
- * 默认返回 -ENOSYS;接入真实毫秒 tick 时直接改本文件该函数体即可,
- * 无需重写文件外符号(命名空间内 static inline,无 ODR 问题),例如:
- *   return static_cast<int>(HAL_GetTick());
- *
+ * @brief 返回系统毫秒 tick(通过 OSAL 获取)
  * @return 系统启动以来的毫秒数
  */
 static inline int get_tick()
 {
-    return -ENOSYS;
+    return static_cast<int>(osal_time_ms());
 }
 }
